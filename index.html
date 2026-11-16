@@ -28,6 +28,7 @@
     display:flex; flex-direction:column; cursor:pointer; position:relative; user-select:none; }
   .card.monster{ background:var(--monster); } .card.spell{ background:var(--spell); } .card.trap{ background:var(--trap); }
   .card.back{ background:repeating-linear-gradient(45deg, var(--back), var(--back) 6px, #232860 6px, #232860 12px); }
+  .card.back.defpos{ transform:rotate(90deg) scale(.78); }
   .card .nm{ font-weight:bold; line-height:1.15; }
   .card .lv{ color:var(--gold); font-size:10px; }
   .card .kw{ color:var(--dim); font-size:10px; margin-top:2px; }
@@ -35,6 +36,9 @@
   .card .atk{ color:var(--gold); } .card .atk.up{ color:var(--green); }
   .card .hp.hurt{ color:var(--red); }
   .card.used{ opacity:.6; }
+  .card.defpos{ transform:rotate(90deg) scale(.78); }
+  .card.facedown{ background:repeating-linear-gradient(45deg, #4a3520, #4a3520 6px, var(--monster) 6px, var(--monster) 12px); }
+  .card .stats .off{ color:var(--dim); font-weight:normal; }
   .card.ready{ box-shadow:0 0 0 2px var(--green); }
   .card.sel{ box-shadow:0 0 0 3px var(--me); }
   .card.target, .lp.target{ box-shadow:0 0 0 3px var(--red); border-color:var(--red); cursor:crosshair; }
@@ -56,6 +60,8 @@
   .log .good{ color:var(--green); } .log .act{ font-weight:bold; }
   .banner{ font-size:22px; font-weight:bold; color:var(--gold); }
   .dim{ color:var(--dim); }
+  select{ font:inherit; color:var(--text); background:var(--head); border:1px solid var(--line); border-radius:4px; padding:2px 6px; }
+  .rules{ font-size:12px; color:var(--dim); margin:6px 0 0; padding-left:16px; }
 </style>
 </head>
 <body>
@@ -88,7 +94,10 @@
   <div class="side">
     <div class="box detail" id="detail"><span class="dim">Hover a card to read it.</span></div>
     <div class="box log" id="log"></div>
-    <div class="box"><button id="btnNew">New duel</button> <span class="dim">You vs. the AI.</span></div>
+    <div class="box">
+      <div><select id="mode"></select> <button id="btnNew">New duel</button></div>
+      <ul class="rules" id="rules"></ul>
+    </div>
   </div>
 </div>
 
@@ -102,7 +111,10 @@ function $(id){ return document.getElementById(id); }
 function h(tag, cls, text){ var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
 
 function newGame(){
-  g = createGame(['Player', 'Rival'], [false, true]);
+  var mode = $('mode').value;
+  try { localStorage.setItem('fd12.mode', mode); } catch (e){}
+  g = createGame(['Player', 'Rival'], [false, true], mode);
+  renderRules();
   ui = { sel: null, mode: null, msg: '' };
   render();
   runAI();
@@ -114,19 +126,22 @@ function clearSel(){ ui.sel = null; ui.mode = null; ui.msg = ''; }
 
 // ---------------------------------------------------------------- card elements
 
+// c: a card in hand/backrow, or a monster on the field (has .pos). opts.faceDown draws the card back.
 function cardEl(c, opts){
   opts = opts || {};
-  if (opts.faceDown){ var b = h('div', 'card back'); return b; }
-  var k = c.card.kind, e = h('div', 'card ' + k);
+  var onField = c && c.pos != null, defPos = onField && c.pos === 'def';
+  if (opts.faceDown){ var b = h('div', 'card back' + (defPos ? ' defpos' : '')); return b; }
+  var k = c.card.kind, e = h('div', 'card ' + k + (defPos ? ' defpos' : '') + (onField && !c.faceUp ? ' facedown' : ''));
   e.appendChild(h('div', 'nm', c.card.name));
   if (k === 'monster'){
     e.appendChild(h('div', 'lv', '★'.repeat(c.card.lv)));
-    var kws = [c.card.taunt && 'Taunt', c.card.charge && 'Charge'].filter(Boolean).join(' · ');
+    var kws = [rule(g, c.card, 'taunt') && 'Taunt', rule(g, c.card, 'charge') && 'Charge'].filter(Boolean).join(' · ');
+    if (onField && !c.faceUp) kws = 'Set';
     if (kws) e.appendChild(h('div', 'kw', kws));
-    var st = h('div', 'stats'), onField = c.hp != null;
-    var atk = onField ? atkOf(c) : c.card.atk, hp = onField ? c.hp : c.card.hp;
-    st.appendChild(h('span', 'atk' + (onField && c.boost > 0 ? ' up' : ''), atk));
-    st.appendChild(h('span', 'hp' + (onField && hp < c.card.hp ? ' hurt' : ''), hp));
+    var st = h('div', 'stats'), atk = onField ? atkOf(c) : c.card.atk;
+    st.appendChild(h('span', 'atk' + (onField && c.boost > 0 ? ' up' : '') + (defPos ? ' off' : ''), atk));
+    if (ygo(g)) st.appendChild(h('span', 'def' + (onField && !defPos ? ' off' : ''), c.card.def));
+    else { var hp = onField ? c.hp : c.card.hp; st.appendChild(h('span', 'hp' + (hp < c.card.hp ? ' hurt' : ''), hp)); }
     e.appendChild(st);
   } else {
     e.appendChild(h('div', 'kw', k === 'spell' ? 'Spell' : 'Trap'));
@@ -140,11 +155,13 @@ function showDetail(c){
   d.innerHTML = '';
   d.appendChild(h('h3', null, c.card.name));
   if (k === 'monster'){
-    d.appendChild(h('div', 'meta', 'Monster · Level ' + c.card.lv + ' · ' + c.card.atk + ' ATK / ' + c.card.hp + ' HP'));
+    d.appendChild(h('div', 'meta', 'Monster · Level ' + c.card.lv + ' · ' + c.card.atk + ' ATK / ' + (ygo(g) ? c.card.def + ' DEF' : c.card.hp + ' HP')));
+    if (c.pos) d.appendChild(h('div', 'meta', (c.faceUp ? '' : 'Face-down ') + (c.pos === 'atk' ? 'Attack' : 'Defense') + ' Position' + (c.faceUp || !ygo(g) ? '' : ' (hidden from the rival)')));
     var need = tributesFor(c.card);
     if (need) d.appendChild(h('div', 'meta', 'Tribute ' + need + ' to normal summon.'));
   } else d.appendChild(h('div', 'meta', k === 'spell' ? 'Spell' : 'Trap'));
-  if (c.card.text) d.appendChild(h('p', null, c.card.text));
+  var text = rule(g, c.card, 'text');
+  if (text) d.appendChild(h('p', null, text));
 }
 
 function slotEl(content){ var s = h('div', 'slot'); if (content) s.appendChild(content); return s; }
@@ -173,12 +190,12 @@ function render(){
   if (mode && mode.kind === 'attack'){ attackTargets(g).forEach(function(t){ if (t < 0) lpTarget = true; else targets.push(t); }); }
   if (mode && mode.kind === 'target'){
     foe.monsters.forEach(function(m, s){ if (m) targets.push(s); });
-    if (mode.card.target === 'any') lpTarget = true;
+    if (rule(g, mode.card, 'target') === 'any') lpTarget = true;
   }
 
   fillRow('foeMon', foe.monsters, function(m, s){
     if (!m) return null;
-    var e = cardEl(m);
+    var e = cardEl(m, { faceDown: !m.faceUp });
     if (targets.indexOf(s) >= 0){ e.classList.add('target'); e.onclick = function(){ pickTarget(AI, s); }; }
     return e;
   });
@@ -187,7 +204,7 @@ function render(){
   fl.onclick = lpTarget ? function(){ pickTarget(AI, -1); } : null;
 
   // my monsters
-  var anyTarget = mode && mode.kind === 'target' && mode.card.target === 'any';
+  var anyTarget = mode && mode.kind === 'target' && rule(g, mode.card, 'target') === 'any';
   fillRow('myMon', me.monsters, function(m, s){
     if (!m) return null;
     var e = cardEl(m);
@@ -275,7 +292,8 @@ function renderActions(){
     var c = me.hand[sel.idx];
     if (c.card.kind === 'monster'){
       var err = summonBlock(g, sel.idx);
-      a.appendChild(button('Summon', function(){ startSummon(sel.idx); }, err));
+      a.appendChild(button('Summon', function(){ startSummon(sel.idx, false); }, err));
+      if (ygo(g)) a.appendChild(button('Set', function(){ startSummon(sel.idx, true); }, err));
       if (err) a.appendChild(h('span', 'msg', err));
     } else {
       if (c.card.kind === 'spell'){
@@ -284,12 +302,17 @@ function renderActions(){
       }
       a.appendChild(button('Set', function(){ act(setCard(g, sel.idx)); }, setBlock(g, sel.idx)));
     }
+  } else if (sel && sel.type === 'monster'){
+    var m = me.monsters[sel.slot], pe = positionBlock(g, sel.slot);
+    var label = !m.faceUp ? 'Flip summon' : m.pos === 'atk' ? 'To Defense Position' : 'To Attack Position';
+    a.appendChild(button(label, function(){ act(changePosition(g, sel.slot)); }, pe));
+    if (pe) a.appendChild(h('span', 'msg', pe));
   } else if (sel && sel.type === 'backrow'){
     var bc = me.backrow[sel.slot];
     if (bc.card.kind === 'spell') a.appendChild(button('Activate', function(){ startSpell('backrow', sel.slot); }, spellBlockLoose(bc.card)));
     else a.appendChild(h('span', 'msg', 'Traps fire on the rival\'s turn, when one of their monsters attacks.'));
   } else {
-    a.appendChild(h('span', 'msg', g.phase === 'battle' ? 'Click a glowing monster to attack.' : 'Click a card in your hand to play it.'));
+    a.appendChild(h('span', 'msg', g.phase === 'battle' ? 'Click a glowing monster to attack.' : 'Click a card in your hand to play it' + (ygo(g) ? ', or a monster to change its position.' : '.')));
   }
   if (ui.msg) a.appendChild(h('span', 'msg', ' — ' + ui.msg));
 }
@@ -315,23 +338,25 @@ function clickMyMonster(s){
   if (mode && mode.kind === 'tribute'){
     var i = mode.picked.indexOf(s);
     if (i >= 0) mode.picked.splice(i, 1); else mode.picked.push(s);
-    if (mode.picked.length === mode.need){ var err = summon(g, mode.handIdx, mode.picked); clearSel(); fail(err); }
+    if (mode.picked.length === mode.need){ var err = summon(g, mode.handIdx, mode.picked, mode.set); clearSel(); fail(err); }
     return render();
   }
   if (canAttack(g, s)){ clearSel(); ui.sel = { type: 'monster', slot: s }; ui.mode = { kind: 'attack', slot: s }; return render(); }
-  clearSel(); render();
+  clearSel();
+  if (ygo(g) && isMain(g)) ui.sel = { type: 'monster', slot: s };
+  render();
 }
 
-function startSummon(i){
+function startSummon(i, set){
   var need = tributesFor(g.players[ME].hand[i].card);
-  if (!need){ return act(summon(g, i, [])); }
-  ui.mode = { kind: 'tribute', handIdx: i, need: need, picked: [] };
+  if (!need){ return act(summon(g, i, [], set)); }
+  ui.mode = { kind: 'tribute', handIdx: i, need: need, picked: [], set: set };
   render();
 }
 
 function startSpell(from, idx){
   var list = from === 'hand' ? g.players[ME].hand : g.players[ME].backrow, c = list[idx];
-  if (!c.card.target) return act(activateSpell(g, from, idx, null));
+  if (!rule(g, c.card, 'target')) return act(activateSpell(g, from, idx, null));
   ui.mode = { kind: 'target', from: from, idx: idx, card: c.card };
   render();
 }
@@ -351,6 +376,21 @@ $('btnBattle').onclick = function(){ act(toBattle(g)); };
 $('btnMain2').onclick = function(){ act(toMain2(g)); };
 $('btnEnd').onclick = function(){ act(endTurn(g)); runAI(); };
 $('btnNew').onclick = newGame;
+$('mode').onchange = newGame;
+
+Object.keys(MODES).forEach(function(k){ var o = h('option', null, MODES[k]); o.value = k; $('mode').appendChild(o); });
+try { var saved = localStorage.getItem('fd12.mode'); if (MODES[saved]) $('mode').value = saved; } catch (e){}
+
+var RULES = {
+  ygo: ['Summon in Attack Position, or Set face-down in Defense Position.', 'Change a monster\'s position once per turn (not the turn it was placed).',
+        'ATK vs ATK: the weaker is destroyed, its owner takes the difference.', 'ATK vs DEF: higher ATK destroys it; lower ATK, the attacker\'s owner takes the difference.',
+        'Attack the rival directly only when they have no monsters.'],
+  hearthstone: ['Monsters have ATK and HP. When one attacks another, both deal their ATK to each other.', 'Damage stays until healed. 0 HP = destroyed.',
+                'A monster can\'t attack the turn it\'s summoned unless it has Charge.', 'Attack the rival directly unless they have a Taunt monster.'],
+  oneway: ['Monsters have ATK and HP. When one attacks another, it deals its ATK; the target doesn\'t hit back.', 'Damage stays until healed. 0 HP = destroyed.',
+           'A monster can\'t attack the turn it\'s summoned unless it has Charge.', 'Attack the rival directly unless they have a Taunt monster.']
+};
+function renderRules(){ var r = $('rules'); r.innerHTML = ''; RULES[g.mode].forEach(function(t){ r.appendChild(h('li', null, t)); }); }
 document.addEventListener('keydown', function(e){ if (e.key === 'Escape' && myTurn()){ clearSel(); render(); } });
 
 // ---------------------------------------------------------------- AI driver

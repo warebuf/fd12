@@ -1,15 +1,23 @@
-// fd12 duel engine (no DOM). Yu-Gi-Oh structure with Hearthstone combat.
+// fd12 duel engine (no DOM). Yu-Gi-Oh structure with three combat modes (g.mode):
 //
-// Turn: draw (the very first turn skips it) → Main 1 → Battle → Main 2 → End.
+//   'ygo'          classic ATK/DEF. Monsters are in Attack or Defense Position, and can be set face-down.
+//                  Attack vs Attack: the lower ATK is destroyed and its controller takes the difference (tie: both die).
+//                  Attack vs Defense: ATK > DEF destroys it, no damage; ATK < DEF, the attacker's controller takes the
+//                  difference. Direct attacks only when the opponent has no monsters. Taunt/Charge don't exist.
+//   'hearthstone'  monsters have ATK and HP. Attacking a monster: both deal their ATK to each other's HP.
+//                  Damage stays until healed; 0 HP = destroyed. A monster can't attack the turn it's summoned (unless
+//                  it has Charge). You can attack the player directly unless they have a Taunt monster.
+//   'oneway'       like 'hearthstone', but the attacked monster doesn't hit back.
+//
+// Turn: draw (the very first turn skips it) → Main 1 → Battle → Main 2 → End. No battle on turn 1.
 // Main phase: one normal summon per turn (level 5-6 tributes 1 monster, 7+ tributes 2), play spells, set spells/traps.
-// Battle: each monster attacks once per turn, never the turn it was summoned (unless it has Charge). No battle on turn 1.
-//   Attacking a monster: both deal their ATK to each other's HP. Damage stays until healed; 0 HP = destroyed.
-//   Attacking the player: the ATK comes off their LP. If the defender has a Taunt monster, you must attack a Taunt monster.
+// Each monster attacks once per turn.
 // Traps: set face-down; from the opponent's next turn on, one can be flipped when an opponent's monster attacks.
 // You lose at 0 LP or when you need to draw from an empty deck.
 
 var START_LP = 8000, START_HAND = 5, HAND_LIMIT = 6, ZONES = 5;
 var FIREBALL_DMG = 800, MENDING_LP = 1000, BATTLE_CRY_ATK = 500;
+var MODES = { ygo: 'ATK/DEF (Yu-Gi-Oh)', hearthstone: 'ATK/HP (Hearthstone)', oneway: 'ATK/HP, no hit back' };
 
 var rng = Math.random;
 function shuffle(a){ for (var i = a.length - 1; i > 0; i--){ var j = Math.floor(rng() * (i + 1)); var t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
@@ -21,14 +29,15 @@ function buildDeck(){
   return shuffle(deck);
 }
 
-function createGame(names, aiFlags){
-  var g = { turn: 0, current: rng() < 0.5 ? 0 : 1, phase: 'main1', summoned: false, pending: null, winner: null, log: [] };
+function createGame(names, aiFlags, mode){
+  var g = { mode: MODES[mode] ? mode : 'hearthstone', turn: 0, current: rng() < 0.5 ? 0 : 1, phase: 'main1',
+            summoned: false, pending: null, winner: null, log: [] };
   g.players = [0, 1].map(function(i){
     return { idx: i, name: names[i], ai: !!aiFlags[i], lp: START_LP, deck: buildDeck(), hand: [], gy: [],
              monsters: new Array(ZONES).fill(null), backrow: new Array(ZONES).fill(null) };
   });
   g.players.forEach(function(p){ for (var i = 0; i < START_HAND; i++) p.hand.push(p.deck.pop()); });
-  log(g, g.players[g.current].name + ' goes first.', 'meta');
+  log(g, 'Combat: ' + MODES[g.mode] + '. ' + g.players[g.current].name + ' goes first.', 'meta');
   startTurn(g);
   return g;
 }
@@ -36,15 +45,23 @@ function createGame(names, aiFlags){
 function log(g, text, cls){ g.log.push({ text: text, cls: cls || '' }); }
 function me(g){ return g.players[g.current]; }
 function foe(g){ return g.players[1 - g.current]; }
+function ygo(g){ return g.mode === 'ygo'; }
 function atkOf(m){ return Math.max(0, m.card.atk + m.boost); }
 function freeZone(arr){ return arr.indexOf(null); }
 
+// a card's field for this mode: ATK/DEF mode applies the card's `ygo` overrides and drops the Hearthstone keywords
+function rule(g, card, field){
+  if (!ygo(g)) return card[field];
+  if (card.kind === 'monster' && (field === 'text' || field === 'taunt' || field === 'charge')) return undefined;
+  return card.ygo && field in card.ygo ? card.ygo[field] : card[field];
+}
+
 function startTurn(g){
   g.turn++;
-  g.phase = 'main1'; g.summoned = false;
+  g.phase = 'main1'; g.summoned = false; g.aiHeld = {};
   var p = me(g);
   log(g, '— Turn ' + g.turn + ': ' + p.name + ' —', 'turn');
-  p.monsters.forEach(function(m){ if (m) m.attacked = false; });
+  p.monsters.forEach(function(m){ if (m){ m.attacked = false; m.changed = false; } });
   if (g.turn > 1) draw(g, p, 1);
 }
 
@@ -76,14 +93,16 @@ function destroy(g, p, slot){
   if (!m) return;
   p.monsters[slot] = null;
   p.gy.push({ id: m.id, key: m.key, card: m.card });
-  log(g, p.name + '\'s ' + m.card.name + ' is destroyed.', 'bad');
+  log(g, p.name + '\'s ' + (m.faceUp ? m.card.name : 'face-down monster') + ' is destroyed.', 'bad');
 }
 
-function place(g, p, card, verb){
-  var slot = freeZone(p.monsters);
-  p.monsters[slot] = { id: card.id, key: card.key, card: card.card, hp: card.card.hp, boost: 0,
-                       attacked: false, sick: !card.card.charge };
-  log(g, p.name + ' ' + verb + ' ' + card.card.name + ' (' + card.card.atk + '/' + card.card.hp + ').', 'act');
+// pos: 'atk' or 'def'; a face-down monster is always 'def'
+function place(g, p, card, verb, faceDown){
+  var slot = freeZone(p.monsters), c = card.card;
+  p.monsters[slot] = { id: card.id, key: card.key, card: c, hp: c.hp, boost: 0, pos: faceDown ? 'def' : 'atk', faceUp: !faceDown,
+                       attacked: false, changed: false, placedTurn: g.turn, sick: !ygo(g) && !c.charge };
+  if (faceDown) log(g, p.name + ' sets a monster.', 'act');
+  else log(g, p.name + ' ' + verb + ' ' + c.name + ' (' + c.atk + '/' + (ygo(g) ? c.def : c.hp) + ').', 'act');
 }
 
 // ---------------------------------------------------------------- main phase
@@ -103,18 +122,42 @@ function summonBlock(g, handIdx){
   return null;
 }
 
-function summon(g, handIdx, tributeSlots){
+// set: summon face-down in Defense Position (ATK/DEF mode only)
+function summon(g, handIdx, tributeSlots, set){
   var p = me(g), c = p.hand[handIdx], err = summonBlock(g, handIdx);
   if (err) return err;
+  if (set && !ygo(g)) return 'monsters can\'t be set in this mode';
   tributeSlots = tributeSlots || [];
   if (tributeSlots.length !== tributesFor(c.card) || tributeSlots.some(function(s){ return !p.monsters[s]; })) return 'bad tributes';
   tributeSlots.forEach(function(s){ log(g, p.name + ' tributes ' + p.monsters[s].card.name + '.'); destroyQuiet(p, s); });
   p.hand.splice(handIdx, 1);
-  place(g, p, c, 'summons');
+  place(g, p, c, 'summons', set);
   g.summoned = true;
   return null;
 }
 function destroyQuiet(p, slot){ var m = p.monsters[slot]; p.monsters[slot] = null; p.gy.push({ id: m.id, key: m.key, card: m.card }); }
+
+// ATK/DEF mode: switch Attack ↔ Defense, or flip summon a face-down monster. Once per turn, not the turn it was placed.
+function positionBlock(g, slot){
+  var m = me(g).monsters[slot];
+  if (!ygo(g)) return 'no positions in this mode';
+  if (!m) return 'no monster';
+  if (!isMain(g)) return 'only in a main phase';
+  if (m.placedTurn === g.turn) return 'it was placed this turn';
+  if (m.changed) return 'already changed position this turn';
+  if (m.attacked) return 'it attacked this turn';
+  return null;
+}
+
+function changePosition(g, slot){
+  var err = positionBlock(g, slot);
+  if (err) return err;
+  var p = me(g), m = p.monsters[slot];
+  m.changed = true;
+  if (!m.faceUp){ m.faceUp = true; m.pos = 'atk'; log(g, p.name + ' flip summons ' + m.card.name + '.', 'act'); }
+  else { m.pos = m.pos === 'atk' ? 'def' : 'atk'; log(g, p.name + ' switches ' + m.card.name + ' to ' + (m.pos === 'atk' ? 'Attack' : 'Defense') + ' Position.', 'act'); }
+  return null;
+}
 
 function setBlock(g, handIdx){
   var p = me(g), c = p.hand[handIdx];
@@ -135,18 +178,18 @@ function setCard(g, handIdx){
 
 // target: { player: idx, slot: n } — slot -1 means the player themself
 function spellBlock(g, card, target){
-  var p = me(g), o = foe(g);
+  var p = me(g), o = foe(g), tg = rule(g, card, 'target');
   if (card.kind !== 'spell') return 'not a spell';
   if (!isMain(g)) return 'only in a main phase';
-  if (card.target === 'enemyMonster' && !o.monsters.some(Boolean)) return 'no target';
+  if (tg === 'enemyMonster' && !o.monsters.some(Boolean)) return 'no target';
   if (card === CARDS.rebirth){
     if (!p.gy.some(function(c){ return c.card.kind === 'monster'; })) return 'no monster in your graveyard';
     if (freeZone(p.monsters) < 0) return 'monster zones full';
   }
   if (target){
-    if (card.target === 'enemyMonster' && (target.player !== o.idx || !o.monsters[target.slot])) return 'bad target';
-    if (card.target === 'any' && target.slot >= 0 && !g.players[target.player].monsters[target.slot]) return 'bad target';
-  } else if (card.target) return 'needs a target';
+    if (tg === 'enemyMonster' && (target.player !== o.idx || !o.monsters[target.slot])) return 'bad target';
+    if (tg === 'any' && target.slot >= 0 && !g.players[target.player].monsters[target.slot]) return 'bad target';
+  } else if (tg) return 'needs a target';
   return null;
 }
 
@@ -167,8 +210,8 @@ function resolveSpell(g, key, target){
   var p = me(g), o = foe(g);
   if (key === 'freshInsight') draw(g, p, 2);
   else if (key === 'fireball'){
-    var tp = g.players[target.player];
-    if (target.slot < 0) damagePlayer(g, tp, FIREBALL_DMG);
+    var tp = target ? g.players[target.player] : o;
+    if (!target || target.slot < 0) damagePlayer(g, tp, FIREBALL_DMG);
     else { log(g, tp.monsters[target.slot].card.name + ' takes ' + FIREBALL_DMG + ' damage.'); damageMonster(g, tp, target.slot, FIREBALL_DMG); }
   }
   else if (key === 'mendingLight'){
@@ -202,22 +245,25 @@ function toMain2(g){
 
 function canAttack(g, slot){
   var m = me(g).monsters[slot];
-  return g.phase === 'battle' && !g.pending && !g.winner && m && !m.attacked && !m.sick && atkOf(m) > 0;
+  if (g.phase !== 'battle' || g.pending || g.winner || !m || m.attacked) return false;
+  if (ygo(g)) return m.pos === 'atk';
+  return !m.sick && atkOf(m) > 0;
 }
 
 // legal targets for an attack: monster slots of the opponent, and -1 for their LP
 function attackTargets(g){
   var o = foe(g), taunts = [], all = [];
-  o.monsters.forEach(function(m, s){ if (m){ all.push(s); if (m.card.taunt) taunts.push(s); } });
+  o.monsters.forEach(function(m, s){ if (m){ all.push(s); if (rule(g, m.card, 'taunt')) taunts.push(s); } });
+  if (ygo(g)) return all.length ? all : [-1];
   return taunts.length ? taunts : all.concat([-1]);
 }
 
 function attack(g, slot, target){
   if (!canAttack(g, slot)) return 'that monster can\'t attack';
   if (attackTargets(g).indexOf(target) < 0) return 'illegal target';
-  var p = me(g), o = foe(g), m = p.monsters[slot];
+  var p = me(g), o = foe(g), m = p.monsters[slot], d = o.monsters[target];
   m.attacked = true;
-  log(g, m.card.name + ' attacks ' + (target < 0 ? o.name : o.monsters[target].card.name) + '.', 'act');
+  log(g, m.card.name + ' attacks ' + (target < 0 ? o.name : d.faceUp ? d.card.name : 'a face-down monster') + '.', 'act');
   var traps = readyTraps(g, o);
   if (!traps.length) return resolveAttack(g, slot, target);
   g.pending = { slot: slot, target: target, traps: traps };
@@ -245,8 +291,8 @@ function respondTrap(g, trapSlot){
   if (t.key === 'wardBarrier') log(g, 'The attack is negated.');
   else if (t.key === 'counterSpike') destroy(g, p, pa.slot);
   else if (t.key === 'mirrorWard'){
-    var n = atkOf(m);
-    p.monsters.forEach(function(x, s){ if (x) damageMonster(g, p, s, n); });
+    if (ygo(g)) p.monsters.forEach(function(x, s){ if (x && x.pos === 'atk') destroy(g, p, s); });
+    else { var n = atkOf(m); p.monsters.forEach(function(x, s){ if (x) damageMonster(g, p, s, n); }); }
   }
   return null;
 }
@@ -257,10 +303,28 @@ function resolveAttack(g, slot, target){
   if (target < 0){ damagePlayer(g, o, atkOf(m)); return null; }
   var d = o.monsters[target];
   if (!d) return null;
-  var toD = atkOf(m), toM = atkOf(d);
-  log(g, m.card.name + ' deals ' + toD + ', takes ' + toM + '.');
+  if (ygo(g)) return resolveYgo(g, slot, target);
+  var toD = atkOf(m), toM = g.mode === 'oneway' ? 0 : atkOf(d);
+  log(g, m.card.name + ' deals ' + toD + (toM ? ', takes ' + toM : '') + '.');
   damageMonster(g, o, target, toD);
   damageMonster(g, p, slot, toM);
+  return null;
+}
+
+function resolveYgo(g, slot, target){
+  var p = me(g), o = foe(g), m = p.monsters[slot], d = o.monsters[target], a = atkOf(m);
+  if (!d.faceUp){ d.faceUp = true; log(g, 'It\'s ' + d.card.name + ' (' + d.card.atk + '/' + d.card.def + ').'); }
+  if (d.pos === 'atk'){
+    var b = atkOf(d);
+    if (a > b){ destroy(g, o, target); damagePlayer(g, o, a - b); }
+    else if (a < b){ destroy(g, p, slot); damagePlayer(g, p, b - a); }
+    else { log(g, 'Equal ATK.'); destroy(g, o, target); destroy(g, p, slot); }
+  } else {
+    var def = d.card.def;
+    if (a > def) destroy(g, o, target);
+    else if (a < def) damagePlayer(g, p, def - a);
+    else log(g, 'Equal to its DEF: nothing happens.');
+  }
   return null;
 }
 
@@ -288,6 +352,8 @@ function aiPickTrap(g){
 }
 
 function sumAtk(p){ return p.monsters.reduce(function(s, m){ return s + (m ? atkOf(m) : 0); }, 0); }
+// the strongest face-up Attack Position ATK a player has (ATK/DEF mode threat check)
+function maxAtk(p){ return p.monsters.reduce(function(s, m){ return m && m.faceUp && m.pos === 'atk' ? Math.max(s, atkOf(m)) : s; }, 0); }
 
 // performs one AI action for the current player; returns false when the turn is over (or it's waiting on the human)
 function aiStep(g){
@@ -298,7 +364,7 @@ function aiStep(g){
     for (var i = 0; i < p.hand.length; i++){
       var c = p.hand[i], k = c.key, target = null;
       if (c.card.kind !== 'spell') continue;
-      if (k === 'fireball'){
+      if (k === 'fireball' && rule(g, c.card, 'target')){
         var kill = -1;
         o.monsters.forEach(function(m, s){ if (m && m.hp <= FIREBALL_DMG && (kill < 0 || atkOf(m) > atkOf(o.monsters[kill]))) kill = s; });
         target = { player: o.idx, slot: kill };
@@ -308,7 +374,7 @@ function aiStep(g){
         if (best < 0 || atkOf(o.monsters[best]) < 1500) continue;
         target = { player: o.idx, slot: best };
       } else if (k === 'cataclysm'){ if (sumAtk(o) < sumAtk(p) + 2000) continue; }
-      else if (k === 'battleCry'){ if (g.phase !== 'main1' || g.turn === 1 || p.monsters.filter(function(m, s){ return m && !m.sick; }).length < 2) continue; }
+      else if (k === 'battleCry'){ if (g.phase !== 'main1' || g.turn === 1 || p.monsters.filter(function(m){ return m && !m.sick && m.pos === 'atk'; }).length < 2) continue; }
       else if (k === 'mendingLight'){ if (p.lp > 5000) continue; }
       if (!spellBlock(g, c.card, target)){ activateSpell(g, 'hand', i, target); return true; }
     }
@@ -321,7 +387,19 @@ function aiStep(g){
         var weakest = p.monsters.map(function(m, s){ return m ? s : -1; }).filter(function(s){ return s >= 0; })
                        .sort(function(a, b){ return atkOf(p.monsters[a]) - atkOf(p.monsters[b]); }).slice(0, need);
         var lost = weakest.reduce(function(s, x){ return s + atkOf(p.monsters[x]); }, 0);
-        if (need === 0 || lost < p.hand[pick].card.atk){ summon(g, pick, weakest); return true; }
+        // ATK/DEF mode: set it face-down if it would lose to what the opponent has out
+        var set = ygo(g) && p.hand[pick].card.atk < maxAtk(o);
+        if (need === 0 || lost < p.hand[pick].card.atk){ summon(g, pick, weakest, set); return true; }
+      }
+    }
+    // ATK/DEF mode: go to Attack Position when nothing out-guns it, Defense when something does
+    if (ygo(g)){
+      var threat = maxAtk(o);
+      for (var s = 0; s < ZONES; s++){
+        var m = p.monsters[s];
+        if (!m || positionBlock(g, s)) continue;
+        var wantAtk = m.card.atk > threat;
+        if ((m.pos === 'atk') !== wantAtk && (wantAtk ? g.phase === 'main1' : g.phase === 'main2')){ changePosition(g, s); return true; }
       }
     }
     // set traps
@@ -330,18 +408,11 @@ function aiStep(g){
     endTurn(g); return false;
   }
   if (g.phase === 'battle'){
-    for (var s = 0; s < ZONES; s++){
-      if (!canAttack(g, s)) continue;
-      var a = p.monsters[s], targets = attackTargets(g), choice = null;
-      // a trade where we kill and survive, then a trade where we kill something bigger, else face
-      targets.forEach(function(tg){
-        if (tg < 0) return;
-        var d = o.monsters[tg], kills = atkOf(a) >= d.hp, lives = atkOf(d) < a.hp;
-        var score = kills && lives ? 2 : kills && atkOf(d) > atkOf(a) ? 1 : 0;
-        if (score && (!choice || score > choice.score)) choice = { tg: tg, score: score };
-      });
-      var tgt = choice ? choice.tg : targets.indexOf(-1) >= 0 ? -1 : targets[0];
-      attack(g, s, tgt);
+    for (var a = 0; a < ZONES; a++){
+      if (!canAttack(g, a) || g.aiHeld[p.monsters[a].id]) continue;
+      var tgt = ygo(g) ? aiYgoTarget(g, a) : aiTarget(g, a);
+      if (tgt === null){ g.aiHeld[p.monsters[a].id] = true; continue; }  // holds back
+      attack(g, a, tgt);
       return true;
     }
     toMain2(g); return true;
@@ -349,5 +420,32 @@ function aiStep(g){
   return false;
 }
 
-if (typeof module !== 'undefined') module.exports = { createGame: createGame, summon: summon, setCard: setCard, activateSpell: activateSpell,
-  toBattle: toBattle, toMain2: toMain2, attack: attack, respondTrap: respondTrap, endTurn: endTurn, aiStep: aiStep };
+function aiTarget(g, slot){
+  var a = me(g).monsters[slot], o = foe(g), targets = attackTargets(g), choice = null;
+  // a trade where we kill and survive, then a trade where we kill something bigger, else face
+  targets.forEach(function(tg){
+    if (tg < 0) return;
+    var d = o.monsters[tg], kills = atkOf(a) >= d.hp, lives = g.mode === 'oneway' || atkOf(d) < a.hp;
+    var score = kills && lives ? 2 + atkOf(d) / 10000 : kills && atkOf(d) > atkOf(a) ? 1 : 0;
+    if (score && (!choice || score > choice.score)) choice = { tg: tg, score: score };
+  });
+  return choice ? choice.tg : targets.indexOf(-1) >= 0 ? -1 : targets[0];
+}
+
+// ATK/DEF mode: go direct if possible, else the best monster it can destroy without losing anything; else hold back
+function aiYgoTarget(g, slot){
+  var a = atkOf(me(g).monsters[slot]), o = foe(g), targets = attackTargets(g), choice = null;
+  if (targets[0] === -1) return -1;
+  targets.forEach(function(tg){
+    var d = o.monsters[tg], score;
+    if (!d.faceUp) score = a >= 1500 ? 1 : 0;   // a guess
+    else if (d.pos === 'atk') score = a > atkOf(d) ? 2 + atkOf(d) / 10000 : 0;
+    else score = a > d.card.def ? 1.5 : 0;
+    if (score && (!choice || score > choice.score)) choice = { tg: tg, score: score };
+  });
+  return choice ? choice.tg : null;
+}
+
+if (typeof module !== 'undefined') module.exports = { MODES: MODES, createGame: createGame, summon: summon, setCard: setCard,
+  changePosition: changePosition, activateSpell: activateSpell, toBattle: toBattle, toMain2: toMain2, attack: attack,
+  respondTrap: respondTrap, endTurn: endTurn, aiStep: aiStep };
