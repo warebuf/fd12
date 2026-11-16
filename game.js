@@ -3,7 +3,8 @@
 // Turn: draw (the very first turn skips it) → Main 1 → Battle → Main 2 → End.
 // Main phase: one normal summon per turn (level 5-6 tributes 1 monster, 7+ tributes 2), play spells, set spells/traps.
 // Battle: each monster attacks once per turn, never the turn it was summoned (unless it has Charge). No battle on turn 1.
-//   Attacking a monster: both deal their ATK to each other's HP. Damage stays until healed; 0 HP = destroyed.
+//   Attacking a monster: the attacker deals its ATK to the target's HP; the target doesn't hit back.
+//   Damage stays until healed; 0 HP = destroyed.
 //   Attacking the player: the ATK comes off their LP. If the defender has a Taunt monster, you must attack a Taunt monster.
 // Traps: set face-down; from the opponent's next turn on, one can be flipped when an opponent's monster attacks.
 // You lose at 0 LP or when you need to draw from an empty deck.
@@ -257,10 +258,8 @@ function resolveAttack(g, slot, target){
   if (target < 0){ damagePlayer(g, o, atkOf(m)); return null; }
   var d = o.monsters[target];
   if (!d) return null;
-  var toD = atkOf(m), toM = atkOf(d);
-  log(g, m.card.name + ' deals ' + toD + ', takes ' + toM + '.');
-  damageMonster(g, o, target, toD);
-  damageMonster(g, p, slot, toM);
+  log(g, m.card.name + ' deals ' + atkOf(m) + ' to ' + d.card.name + '.');
+  damageMonster(g, o, target, atkOf(m));
   return null;
 }
 
@@ -333,12 +332,11 @@ function aiStep(g){
     for (var s = 0; s < ZONES; s++){
       if (!canAttack(g, s)) continue;
       var a = p.monsters[s], targets = attackTargets(g), choice = null;
-      // a trade where we kill and survive, then a trade where we kill something bigger, else face
+      // kill the strongest monster this attack can finish off, else go face
       targets.forEach(function(tg){
         if (tg < 0) return;
-        var d = o.monsters[tg], kills = atkOf(a) >= d.hp, lives = atkOf(d) < a.hp;
-        var score = kills && lives ? 2 : kills && atkOf(d) > atkOf(a) ? 1 : 0;
-        if (score && (!choice || score > choice.score)) choice = { tg: tg, score: score };
+        var d = o.monsters[tg];
+        if (atkOf(a) >= d.hp && (!choice || atkOf(d) > choice.atk)) choice = { tg: tg, atk: atkOf(d) };
       });
       var tgt = choice ? choice.tg : targets.indexOf(-1) >= 0 ? -1 : targets[0];
       attack(g, s, tgt);
